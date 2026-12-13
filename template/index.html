@@ -1,0 +1,750 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>空调不制造冷气</title>
+<style>
+  @font-face { font-family: "NotoSC"; src: url(fonts/NotoSansSC-400.woff2) format("woff2"); font-weight: 400; font-display: block; }
+  @font-face { font-family: "NotoSC"; src: url(fonts/NotoSansSC-700.woff2) format("woff2"); font-weight: 700; font-display: block; }
+  @font-face { font-family: "NotoSC"; src: url(fonts/NotoSansSC-900.woff2) format("woff2"); font-weight: 900; font-display: block; }
+  @font-face { font-family: "PlexMono"; src: url(fonts/IBMPlexMono-400.woff2) format("woff2"); font-weight: 400; font-display: block; }
+  @font-face { font-family: "PlexMono"; src: url(fonts/IBMPlexMono-600.woff2) format("woff2"); font-weight: 600; font-display: block; }
+  html, body { margin: 0; background: #0b0f12; overflow: hidden; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script type="module" src="./preview.js"></script>
+<script type="module">
+import { DUR, camAt } from './timeline.js';
+import {
+  clamp, lerp, seg, ease, spring, stageSize, setupCanvas, camera, loadFonts, mix, rgba, hash, TAU
+} from './motion.js';
+
+const { W, H } = stageSize();
+const ctx = setupCanvas(document.getElementById('c'), W, H);
+const U = Math.min(W, H) / 1080;
+const PAPER = { base: '#E9EEE7', warm: '#F4F6EF', ink: '#1B3345', ink2: '#5A7282', hair: '#A9BBB3', grid: '#C6D2CA', heat: '#BE552F', heat2: '#93401F', cold: '#2E7C8C', cold2: '#1B5561', elec: '#C0952C' };
+const F = {
+  cn: (w, s) => `${w} ${s}px "NotoSC", "Noto Sans CJK SC", "PingFang SC", sans-serif`,
+  mono: (w, s) => `${w} ${s}px "PlexMono", "NotoSC", ui-monospace, monospace`,
+};
+
+// ───────── 世界坐标（图纸尺寸，缩放由相机决定） ─────────
+const G = {
+  wallX: 1192, wallTop: 240, wallBot: 940,
+  inU: { x0: 640, y0: 330, x1: 1124, y1: 552 },
+  outU: { x0: 1516, y0: 420, x1: 2118, y1: 900 },
+  coilIn: { x0: 660, y0: 394, x1: 1104, y1: 512 },   // 蒸发器盘管窗口
+  coilOut: { x0: 1540, y0: 470, x1: 1720, y1: 730 },  // 冷凝器盘管
+  fan: { cx: 1966, cy: 636, r: 112 },
+  comp: { cx: 1676, cy: 800, w: 176, h: 200 },
+  valve: { x: 1118, y: 716 },
+};
+const PIPE = {
+  suction: [[1124, 430], [1235, 430], [1235, 700], [1650, 700], [1650, 714]],
+  discharge: [[1752, 776], [1794, 776], [1794, 470], [1724, 470]],
+  liquid: [[1540, 700], [1470, 700], [1470, 848], [1118, 848], [1118, 552], [1124, 552]],
+};
+
+// ───────── 基础绘制 ─────────
+const A = (t, t0, d = 0.6) => ease.outCubic(seg(t, t0, t0 + d));
+const vis = (t, a, b, fin = 0.5, fout = 0.4) => Math.min(A(t, a, fin), 1 - ease.inCubic(seg(t, b - fout, b)));
+
+function ink(w, color = PAPER.ink, alpha = 1) { ctx.strokeStyle = color; ctx.lineWidth = w; ctx.globalAlpha = alpha; }
+function fill(color, alpha = 1) { ctx.fillStyle = color; ctx.globalAlpha = alpha; }
+function line(x1, y1, x2, y2, w = 1.6, color = PAPER.ink, alpha = 1, dash = null) {
+  ctx.save(); ink(w, color, alpha); if (dash) ctx.setLineDash(dash);
+  ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); ctx.restore();
+}
+function poly(pts, w = 1.6, color = PAPER.ink, alpha = 1, close = false, dash = null) {
+  if (!pts.length) return;
+  ctx.save(); ink(w, color, alpha); if (dash) ctx.setLineDash(dash);
+  ctx.beginPath(); pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+  if (close) ctx.closePath(); ctx.stroke(); ctx.restore();
+}
+function rrect(x, y, w, h, r, color, alpha = 1, strokeW = 0, stroke = null, dash = null) {
+  ctx.save(); ctx.beginPath(); ctx.roundRect(x, y, w, h, Math.min(r, Math.abs(w) / 2, Math.abs(h) / 2));
+  ctx.globalAlpha = alpha; if (color) { ctx.fillStyle = color; ctx.fill(); }
+  if (strokeW) { ctx.strokeStyle = stroke || PAPER.ink; ctx.lineWidth = strokeW; if (dash) ctx.setLineDash(dash); ctx.stroke(); }
+  ctx.restore();
+}
+function txt(s, x, y, { size = 26, weight = 400, color = PAPER.ink, alpha = 1, align = 'left', base = 'alphabetic', mono: m = false, ls = 0 } = {}) {
+  ctx.save(); ctx.globalAlpha = alpha; ctx.fillStyle = color;
+  ctx.font = m ? F.mono(weight >= 600 ? 600 : 400, size) : F.cn(weight, size);
+  ctx.textAlign = align; ctx.textBaseline = base;
+  if (ls) {
+    const chars = [...s];
+    let cx = align === 'center' ? -chars.reduce((a, c) => a + ctx.measureText(c).width + ls, 0) / 2 : 0;
+    for (const c of chars) { ctx.fillText(c, x + cx, y); cx += ctx.measureText(c).width + ls; }
+  } else ctx.fillText(s, x, y);
+  ctx.restore();
+}
+function measure(s, size, weight = 400, m = false) {
+  ctx.save(); ctx.font = m ? F.mono(weight >= 600 ? 600 : 400, size) : F.cn(weight, size); const w = ctx.measureText(s).width; ctx.restore(); return w;
+}
+function hatch(x, y, w, h, { gap = 9, angle = -Math.PI / 4, color = PAPER.ink2, alpha = 0.5, lineW = 1 } = {}) {
+  ctx.save(); ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip(); ink(lineW, color, alpha);
+  const dx = Math.cos(angle), dy = Math.sin(angle), L = Math.abs(w) + Math.abs(h) + 40;
+  for (let s = -Math.abs(h) - Math.abs(w); s < Math.abs(w) + Math.abs(h); s += gap) {
+    ctx.beginPath(); ctx.moveTo(x + s, y); ctx.lineTo(x + s + dx * L, y + dy * L); ctx.stroke();
+  }
+  ctx.restore();
+}
+function arrowHead(x, y, ang, size = 12, color = PAPER.ink, alpha = 1) {
+  ctx.save(); ctx.globalAlpha = alpha; ctx.fillStyle = color; ctx.translate(x, y); ctx.rotate(ang);
+  ctx.beginPath(); ctx.moveTo(size, 0); ctx.lineTo(-size * 0.55, size * 0.5); ctx.lineTo(-size * 0.55, -size * 0.5); ctx.closePath(); ctx.fill(); ctx.restore();
+}
+function arrow(x1, y1, x2, y2, { size = 13, color = PAPER.ink, alpha = 1, w = 1.6, dash = null } = {}) {
+  const ang = Math.atan2(y2 - y1, x2 - x1);
+  line(x1, y1, x2 - Math.cos(ang) * size * 0.8, y2 - Math.sin(ang) * size * 0.8, w, color, alpha, dash);
+  arrowHead(x2, y2, ang, size, color, alpha);
+}
+function pathLen(pts) { let t = 0; for (let i = 1; i < pts.length; i++) t += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]); return t; }
+function along(pts, s) {
+  const total = pathLen(pts); s = ((s % total) + total) % total;
+  for (let i = 1; i < pts.length; i++) {
+    const d = Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]), a = pts[i - 1], c = pts[i];
+    if (s <= d || i === pts.length - 1) {
+      const k = d ? s / d : 0;
+      return { x: lerp(a[0], c[0], k), y: lerp(a[1], c[1], k), ang: Math.atan2(c[1] - a[1], c[0] - a[0]) };
+    }
+    s -= d;
+  }
+  return { x: pts.at(-1)[0], y: pts.at(-1)[1], ang: 0 };
+}
+function strokePartial(pts, k, { w = 1.6, color = PAPER.ink, alpha = 1, dash = null, close = false } = {}) {
+  if (!pts.length || k <= 0) return;
+  const total = pathLen(pts), target = total * clamp(k);
+  ctx.save(); ink(w, color, alpha); if (dash) ctx.setLineDash(dash);
+  ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]);
+  let acc = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const prev = pts[i - 1], cur = pts[i], d = Math.hypot(cur[0] - prev[0], cur[1] - prev[1]);
+    if (acc + d <= target) { ctx.lineTo(cur[0], cur[1]); acc += d; }
+    else { const q = (target - acc) / d; ctx.lineTo(lerp(prev[0], cur[0], q), lerp(prev[1], cur[1], q)); break; }
+  }
+  if (close && k >= 1) ctx.closePath();
+  ctx.stroke(); ctx.restore();
+}
+function flowMarks(pts, t, { gap = 60, speed = 36, color = PAPER.ink, alpha = 1, size = 5, reverse = false } = {}) {
+  const total = pathLen(pts), off = ((t * speed) % gap + gap) % gap;
+  for (let s = off; s < total; s += gap) {
+    const p = along(pts, reverse ? total - s : s);
+    ctx.save(); ctx.globalAlpha = alpha; ctx.fillStyle = color; ctx.translate(p.x, p.y); ctx.rotate(p.ang + (reverse ? Math.PI : 0));
+    ctx.beginPath(); ctx.moveTo(size, 0); ctx.lineTo(-size * 0.9, size * 0.6); ctx.lineTo(-size * 0.9, -size * 0.6); ctx.closePath(); ctx.fill(); ctx.restore();
+  }
+}
+function leader(text, lx, ly, tx, ty, { size = 26, color = PAPER.ink, alpha = 1, align = 'left', weight = 700, gapY = 8 } = {}) {
+  ctx.save(); ctx.globalAlpha = alpha;
+  line(lx, ly, tx, ty, 1.3, PAPER.ink2, alpha * 0.9);
+  ctx.beginPath(); ctx.fillStyle = PAPER.ink; ctx.arc(tx, ty, 3.6, 0, TAU); ctx.fill();
+  txt(text, lx + (align === 'right' ? -8 : 8), ly - gapY, { size, color, alpha, align, weight });
+  ctx.restore();
+}
+function readout(x, y, label, value, unit, { color = PAPER.ink, alpha = 1, size = 44, labelSize = 18, align = 'left' } = {}) {
+  ctx.save(); ctx.globalAlpha = alpha;
+  txt(label, x, y - size * 1.06, { size: labelSize, color: PAPER.ink2, alpha, mono: true, align });
+  const vw = measure(value, size, 600, true), uw = measure(unit, size * 0.5, 400, true);
+  let vx = x, ux = x + 8;
+  if (align === 'center') { vx = x - (vw + 8 + uw) / 2; ux = vx + vw + 8; txt(value, vx, y, { size, color, alpha, mono: true, weight: 600, align: 'left' }); txt(unit, ux, y, { size: size * 0.5, color: PAPER.ink2, alpha, mono: true }); }
+  else if (align === 'right') { vx = x - 8 - uw - vw; ux = x - uw; txt(value, vx, y, { size, color, alpha, mono: true, weight: 600, align: 'left' }); txt(unit, ux, y, { size: size * 0.5, color: PAPER.ink2, alpha, mono: true }); }
+  else { txt(value, x, y, { size, color, alpha, mono: true, weight: 600 }); txt(unit, x + vw + 8, y, { size: size * 0.5, color: PAPER.ink2, alpha, mono: true }); }
+  ctx.restore();
+}
+function dial(cx, cy, r, value, max, { label = '', color = PAPER.ink, alpha = 1, size = 14 } = {}) {
+  ctx.save(); ctx.globalAlpha = alpha;
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, TAU); ctx.strokeStyle = rgba(PAPER.ink, 0.4); ctx.lineWidth = 1.2; ctx.stroke();
+  ctx.beginPath(); ctx.arc(cx, cy, r - 5, 0, TAU); ctx.strokeStyle = rgba(PAPER.ink, 0.18); ctx.lineWidth = 0.8; ctx.stroke();
+  for (let i = 0; i <= 10; i++) {
+    const a = -2.35 + (4.7 * i) / 10;
+    line(cx + Math.cos(a) * (r - 6), cy + Math.sin(a) * (r - 6), cx + Math.cos(a) * (r - 1), cy + Math.sin(a) * (r - 1), i % 5 === 0 ? 1.4 : 0.9, PAPER.ink, alpha * 0.65);
+  }
+  const a = -2.35 + 4.7 * clamp(value / max);
+  ctx.strokeStyle = color; ctx.lineWidth = 2.4;
+  ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(a) * (r - 8), cy + Math.sin(a) * (r - 8)); ctx.stroke();
+  ctx.beginPath(); ctx.arc(cx, cy, 3, 0, TAU); ctx.fillStyle = color; ctx.fill();
+  txt(value + ' ' + label, cx, cy + r * 0.62, { size, mono: true, color: PAPER.ink2, alpha, align: 'center' });
+  ctx.restore();
+}
+function dimLine(x1, y1, x2, y2, label, { alpha = 1, size = 15, off = 0 } = {}) {
+  const ang = Math.atan2(y2 - y1, x2 - x1), nx = Math.sin(ang), ny = -Math.cos(ang);
+  const ax = x1 + nx * off, ay = y1 + ny * off, bx = x2 + nx * off, by = y2 + ny * off;
+  line(ax, ay, bx, by, 1, PAPER.ink2, alpha * 0.75);
+  arrowHead(ax, ay, ang + Math.PI, 7, PAPER.ink2, alpha * 0.75);
+  arrowHead(bx, by, ang, 7, PAPER.ink2, alpha * 0.75);
+  const mx = (ax + bx) / 2, my = (ay + by) / 2;
+  txt(label, mx, my - 6, { size, mono: true, color: PAPER.ink2, alpha, align: 'center', weight: 400 });
+}
+
+// 纸张纹理（固定种子，一次生成）
+let paperPattern = null, vignette = null;
+function makePaper() {
+  const tile = document.createElement('canvas'); tile.width = tile.height = 200;
+  const g = tile.getContext('2d');
+  g.fillStyle = PAPER.base; g.fillRect(0, 0, 200, 200);
+  for (let i = 0; i < 1800; i++) {
+    const x = hash(i, 11) * 200, y = hash(i, 12) * 200, a = 0.02 + hash(i, 13) * 0.045;
+    g.fillStyle = hash(i, 14) > 0.55 ? `rgba(88,108,98,${a})` : `rgba(255,255,255,${a * 1.6})`;
+    g.fillRect(x, y, 1 + hash(i, 15) * 1.5, 1 + hash(i, 16) * 1.2);
+  }
+  for (let i = 0; i < 20; i++) {
+    const y = hash(i, 21) * 200, x = hash(i, 22) * 200, len = 24 + hash(i, 23) * 70, a = 0.02 + hash(i, 24) * 0.018;
+    g.strokeStyle = `rgba(80,100,92,${a})`; g.lineWidth = 0.8;
+    g.beginPath(); g.moveTo(x, y); g.quadraticCurveTo(x + len * 0.5, y + 3, x + len, y + hash(i, 25) * 3); g.stroke();
+  }
+  paperPattern = ctx.createPattern(tile, 'repeat');
+}
+function makeVignette() {
+  const c = document.createElement('canvas'); c.width = W; c.height = H; const g = c.getContext('2d');
+  const rad = g.createRadialGradient(W * 0.46, H * 0.44, H * 0.28, W * 0.5, H * 0.5, H * 0.95);
+  rad.addColorStop(0, 'rgba(20,40,40,0)'); rad.addColorStop(0.7, 'rgba(30,45,40,0.045)'); rad.addColorStop(1, 'rgba(24,38,36,0.17)');
+  g.fillStyle = rad; g.fillRect(0, 0, W, H); vignette = c;
+}
+
+// ───────── 部件 ─────────
+function drawLegend(t, alpha) {
+  const x = 664, y = 858, w = 330, h = 116;
+  rrect(x, y, w, h, 6, rgba(PAPER.warm, 0.86), alpha, 1, rgba(PAPER.ink, 0.55));
+  txt('图例 LEGEND', x + 12, y + 24, { size: 15, mono: true, alpha: alpha * 0.85, color: PAPER.ink2, weight: 600 });
+  const items = [[PAPER.cold, '低压回气'], [PAPER.heat, '高压排气'], [PAPER.heat2, '高压液']];
+  items.forEach(([c, label], i) => {
+    const yy = y + 46 + i * 24;
+    line(x + 14, yy - 4, x + 44, yy - 4, 2.4, c, alpha);
+    txt(label, x + 56, yy, { size: 17, alpha: alpha * 0.85, color: PAPER.ink, weight: 400 });
+  });
+  arrowHead(x + w - 56, y + 42, 0, 8, PAPER.heat, alpha * 0.8);
+  txt('热量', x + w - 46, y + 46, { size: 17, alpha: alpha * 0.85, color: PAPER.heat, weight: 500 });
+}
+
+function drawWall(alpha) {
+  const x = G.wallX, y0 = G.wallTop, y1 = G.wallBot;
+  line(x - 16, y0, x - 16, y1, 1.2, PAPER.ink, alpha * 0.7);
+  line(x + 16, y0, x + 16, y1, 1.2, PAPER.ink, alpha * 0.7);
+  hatch(x - 16, y0, 32, y1 - y0, { gap: 13, angle: -Math.PI / 3, color: PAPER.ink2, alpha: alpha * 0.3 });
+  line(x - 16, y0, x + 16, y0, 1.2, PAPER.ink, alpha * 0.7);
+  line(x - 16, y1, x + 16, y1, 1.2, PAPER.ink, alpha * 0.7);
+}
+
+function drawIndoorUnit(t, alpha, open) {
+  const u = G.inU, w = u.x1 - u.x0, h = u.y1 - u.y0;
+  rrect(u.x0, u.y0, w, h, 20, PAPER.warm, alpha, 2.2, PAPER.ink);
+  // 顶部进风栅
+  ctx.save(); ctx.globalAlpha = alpha;
+  for (let i = 0; i < 9; i++) {
+    const yy = u.y0 + 12 + i * 4.5;
+    line(u.x0 + 26, yy, u.x1 - 26, yy, 1, PAPER.ink, alpha * (0.5 - i * 0.035));
+  }
+  // 前面板
+  const px = u.x0 + 14, py = u.y0 + 52, pw = w - 96, ph = h - 104;
+  rrect(px, py, pw, ph, 8, null, alpha, 1.4, rgba(PAPER.ink, 0.75));
+  for (const [cx, cy, sx, sy] of [[px, py, 1, 1], [px + pw, py, -1, 1], [px, py + ph, 1, -1], [px + pw, py + ph, -1, -1]]) {
+    line(cx, cy, cx + 10 * sx, cy, 1, PAPER.ink, alpha * 0.8);
+    line(cx, cy, cx, cy + 10 * sy, 1, PAPER.ink, alpha * 0.8);
+  }
+  // 控制面板
+  rrect(u.x1 - 82, u.y0 + 20, 60, 22, 4, rgba(PAPER.ink, 0.9), alpha);
+  txt('18', u.x1 - 72, u.y0 + 36, { size: 13, mono: true, color: PAPER.base, alpha, weight: 600 });
+  ctx.beginPath(); ctx.fillStyle = PAPER.cold; ctx.globalAlpha = alpha; ctx.arc(u.x1 - 32, u.y0 + 31, 3, 0, TAU); ctx.fill();
+  // 出风口（下沿三条导风板）
+  for (let i = 0; i < 3; i++) {
+    const yy = u.y1 - 34 + i * 10;
+    line(u.x0 + 24, yy, u.x1 - 24, yy - 4, 1.6, PAPER.ink, alpha * 0.85);
+  }
+  rrect(u.x0 + 20, u.y1 - 40, w - 40, 26, 4, null, alpha, 0.9, rgba(PAPER.ink, 0.4), [4, 5]);
+  // 管接口
+  for (const [yy, col] of [[430, PAPER.cold], [535, PAPER.heat2]]) {
+    ctx.beginPath(); ctx.arc(u.x1 - 2, yy, 5, 0, TAU); ctx.fillStyle = col; ctx.globalAlpha = alpha * 0.9; ctx.fill();
+  }
+  ctx.restore();
+  // 剖切窗口
+  if (open > 0.02) {
+    ctx.save(); ctx.globalAlpha = alpha * clamp(open * 1.3);
+    const wy = u.y0 + 60, wh = h - 112;
+    rrect(u.x0 + 20, wy, w - 40, wh, 6, rgba(PAPER.base, 0.9), 1, 1, PAPER.ink2, [7, 6]);
+    ctx.restore();
+    ctx.save(); ctx.beginPath(); ctx.rect(u.x0 + 22, wy + 2, w - 44, wh - 4); ctx.clip();
+    drawEvapCoil(t, clamp(open * 1.2), A(t, 20.0, 1.2));
+    ctx.restore();
+  }
+}
+
+function drawEvapCoil(t, alpha, k) {
+  const e = G.coilIn, w = e.x1 - e.x0, h = e.y1 - e.y0, rows = 4;
+  ctx.save(); ctx.globalAlpha = alpha;
+  // 翅片
+  ink(0.8, PAPER.ink2, alpha * 0.3);
+  for (let x = e.x0 + 8; x < e.x1 - 4; x += 12) { ctx.beginPath(); ctx.moveTo(x, e.y0 + 4); ctx.lineTo(x, e.y1 - 4); ctx.stroke(); }
+  // 蛇形管
+  const tube = [];
+  for (let r = 0; r < rows; r++) {
+    const y = e.y0 + 14 + r * (h - 28) / (rows - 1), xa = e.x0 + 10, xb = e.x1 - 10;
+    if (r === 0) tube.push([xa, y], [xb, y]);
+    else { const py = e.y0 + 14 + (r - 1) * (h - 28) / (rows - 1), edge = r % 2 ? xb : xa; tube.push([edge, py], [edge, y], [r % 2 ? xa : xb, y]); }
+  }
+  strokePartial(tube, k, { w: 7, color: PAPER.base, alpha: alpha * 0.95 });
+  strokePartial(tube, k, { w: 1.8, color: PAPER.cold, alpha });
+  // 管内的制冷剂：液体→气体
+  const total = pathLen(tube);
+  for (let i = 0; i < 30; i++) {
+    const s = (i / 30) * total; if (s > total * k) continue;
+    const p = along(tube, s), vap = clamp(p.d / total * 1.2 - 0.15);
+    ctx.globalAlpha = alpha * 0.9;
+    ctx.fillStyle = mix(PAPER.cold2, PAPER.base, vap * 0.9);
+    ctx.beginPath(); ctx.arc(p.x, p.y, 2.8 - vap * 1.1, 0, TAU); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawOutdoorUnit(t, alpha) {
+  const u = G.outU, w = u.x1 - u.x0, h = u.y1 - u.y0, f = G.fan;
+  rrect(u.x0, u.y0, w, h, 18, PAPER.warm, alpha, 2.2, PAPER.ink);
+  ctx.save(); ctx.globalAlpha = alpha;
+  // 右侧风扇口
+  ctx.beginPath(); ctx.arc(f.cx, f.cy, f.r + 18, 0, TAU); ctx.strokeStyle = PAPER.ink; ctx.lineWidth = 1.6; ctx.stroke();
+  // 防护网
+  ctx.strokeStyle = rgba(PAPER.ink2, 0.55); ctx.lineWidth = 0.9;
+  for (let i = 0; i < 16; i++) { const a = i * TAU / 16; ctx.beginPath(); ctx.moveTo(f.cx + Math.cos(a) * 20, f.cy + Math.sin(a) * 20); ctx.lineTo(f.cx + Math.cos(a) * (f.r + 16), f.cy + Math.sin(a) * (f.r + 16)); ctx.stroke(); }
+  for (let rr = 40; rr < f.r + 12; rr += 22) { ctx.beginPath(); ctx.arc(f.cx, f.cy, rr, 0, TAU); ctx.stroke(); }
+  // 内部结构线
+  line(u.x0 + 24, u.y0 + 30, u.x0 + 24, u.y1 - 30, 1, PAPER.ink2, alpha * 0.5);
+  line(u.x0 + 24, u.y0 + 30, u.x0 + 300, u.y0 + 30, 1, PAPER.ink2, alpha * 0.5);
+  // 接线盒
+  rrect(u.x1 - 92, u.y1 - 62, 44, 30, 4, null, alpha, 1, rgba(PAPER.ink, 0.6));
+  txt('L N', u.x1 - 84, u.y1 - 42, { size: 10, mono: true, alpha: alpha * 0.8, color: PAPER.ink2 });
+  // 机脚
+  rrect(u.x0 + 46, u.y1 - 2, 46, 22, 3, PAPER.ink, alpha * 0.85);
+  rrect(u.x1 - 96, u.y1 - 2, 46, 22, 3, PAPER.ink, alpha * 0.85);
+  ctx.restore();
+  // 冷凝盘管
+  const c = G.coilOut;
+  ctx.save(); ctx.globalAlpha = alpha;
+  ink(0.9, PAPER.ink2, alpha * 0.4);
+  for (let x = c.x0 + 5; x < c.x1 - 3; x += 8) { ctx.beginPath(); ctx.moveTo(x, c.y0 + 4); ctx.lineTo(x, c.y1 - 4); ctx.stroke(); }
+  const rows = 5, tube = [];
+  for (let r = 0; r < rows; r++) {
+    const y = c.y0 + 12 + r * (c.y1 - c.y0 - 24) / (rows - 1), xa = c.x0 + 8, xb = c.x1 - 8;
+    if (r === 0) tube.push([xa, y], [xb, y]);
+    else { const py = c.y0 + 12 + (r - 1) * (c.y1 - c.y0 - 24) / (rows - 1), edge = r % 2 ? xb : xa; tube.push([edge, py], [edge, y], [r % 2 ? xa : xb, y]); }
+  }
+  strokePartial(tube, 1, { w: 5, color: PAPER.base, alpha: alpha * 0.9 });
+  strokePartial(tube, 1, { w: 1.6, color: PAPER.heat2, alpha: alpha * 0.9 });
+  ctx.restore();
+}
+
+function drawFan(t, alpha, ang) {
+  const f = G.fan, r = f.r;
+  ctx.save(); ctx.globalAlpha = alpha;
+  for (let i = 0; i < 5; i++) {
+    const a0 = ang + i * TAU / 5;
+    ctx.save(); ctx.translate(f.cx, f.cy); ctx.rotate(a0);
+    ctx.beginPath(); ctx.moveTo(12, 0);
+    ctx.quadraticCurveTo(r * 0.55, r * 0.34, r - 14, r * 0.14);
+    ctx.quadraticCurveTo(r * 0.5, -r * 0.22, 12, 0);
+    ctx.fillStyle = rgba(PAPER.ink, 0.12); ctx.fill();
+    ctx.strokeStyle = rgba(PAPER.ink, 0.65); ctx.lineWidth = 1.3; ctx.stroke();
+    ctx.restore();
+  }
+  ctx.beginPath(); ctx.arc(f.cx, f.cy, 15, 0, TAU); ctx.fillStyle = rgba(PAPER.ink, 0.8); ctx.fill();
+  ctx.beginPath(); ctx.arc(f.cx, f.cy, 5, 0, TAU); ctx.fillStyle = PAPER.base; ctx.fill();
+  // 转动残影
+  ctx.strokeStyle = rgba(PAPER.ink2, 0.22); ctx.lineWidth = 1;
+  for (let i = 0; i < 3; i++) { ctx.beginPath(); ctx.arc(f.cx, f.cy, r - 26 - i * 8, ang * 0.5 + i, ang * 0.5 + i + 1.1); ctx.stroke(); }
+  ctx.restore();
+}
+
+function drawCompressor(t, alpha, k, spin, hot) {
+  const c = G.comp, x = c.cx - c.w / 2, y = c.cy - c.h / 2, w = c.w, h = c.h;
+  ctx.save(); ctx.globalAlpha = alpha;
+  rrect(x, y, w, h, 26, PAPER.warm, alpha, 2.2, PAPER.ink);
+  // 剖面：壁厚
+  rrect(x + 6, y + 6, w - 12, h - 12, 20, null, alpha, 1, rgba(PAPER.ink2, 0.8));
+  // 下部：电机绕组（排线）
+  hatch(x + 12, c.cy + 18, w - 24, h / 2 - 30, { gap: 7, angle: Math.PI / 4, color: PAPER.ink2, alpha: alpha * 0.4 });
+  line(x + 12, c.cy + 16, x + w - 12, c.cy + 16, 1.2, PAPER.ink2, alpha * 0.7);
+  // 上部：涡旋
+  const cx = c.cx, cy = c.cy - h * 0.20;
+  for (let arm = 0; arm < 2; arm++) {
+    ctx.beginPath();
+    for (let th = 0.15; th < 4.6; th += 0.07) {
+      const rr = 6 + th * 9.2, a = th + spin * 0.6 + arm * Math.PI;
+      const px = cx + Math.cos(a) * rr, py = cy + Math.sin(a) * rr * 0.92;
+      th === 0.15 ? ctx.moveTo(px, py) : ctx.lineTo(px, py);
+    }
+    ctx.strokeStyle = mix(PAPER.ink, PAPER.heat, hot); ctx.lineWidth = 2.4; ctx.stroke();
+  }
+  ctx.beginPath(); ctx.arc(cx, cy, 4.5, 0, TAU); ctx.fillStyle = PAPER.ink; ctx.fill();
+  // 进出气口
+  rrect(cx - 8, y - 12, 18, 14, 3, PAPER.ink, alpha);
+  rrect(cx + 60, c.cy + 4, 16, 12, 3, PAPER.ink, alpha);
+  // 高压侧温标
+  const gx = x + w + 86, gy = y + 40;
+  txt('HIGH', gx, gy - 26, { size: 12, mono: true, alpha: alpha * 0.7, color: PAPER.ink2 });
+  ctx.restore();
+}
+
+function drawCondenserFanHeat(t, alpha) {
+  // 室外机排出的热流（画在风扇外侧）
+  const f = G.fan;
+  for (let i = 0; i < 5; i++) {
+    const y0 = f.cy - 70 + i * 38, yy = y0 + Math.sin(t * 1.6 + i) * 6;
+    line(f.cx + f.r + 12, yy, f.cx + f.r + 150, yy - 8, 1.2, PAPER.heat, alpha * 0.4, [3, 7]);
+  }
+}
+
+function drawValve(t, alpha, open) {
+  const v = G.valve, w = 168, h = 146, x = v.x - w / 2, y = v.y - h / 2;
+  ctx.save(); ctx.globalAlpha = alpha;
+  rrect(x, y, w, h, 8, PAPER.warm, alpha, 1.6, PAPER.ink);
+  // 上下腔体剖面
+  hatch(x + 6, y + 6, w - 12, h * 0.3, { gap: 6, angle: -Math.PI / 4, color: PAPER.ink2, alpha: alpha * 0.4 });
+  hatch(x + 6, y + h * 0.64, w - 12, h * 0.3, { gap: 6, angle: Math.PI / 4, color: PAPER.ink2, alpha: alpha * 0.4 });
+  // 阀座
+  poly([[x + 14, y + h * 0.34], [x + w - 14, y + h * 0.34], [x + w / 2 + 7, v.y], [x + w / 2 - 7, v.y]], 1.2, PAPER.ink2, alpha * 0.8);
+  // 阀针
+  const tip = v.y - 2;
+  poly([[v.x - 7, y + 26], [v.x - 2, tip], [v.x + 2, tip], [v.x + 7, y + 26]], 1.4, PAPER.ink, alpha);
+  // 弹簧
+  ctx.strokeStyle = rgba(PAPER.ink, 0.55); ctx.lineWidth = 1; ctx.beginPath();
+  for (let i = 0; i < 8; i++) { const yy = y + 22 - i * 4.6, xx = v.x + (i % 2 ? 6 : -6); i ? ctx.lineTo(xx, yy) : ctx.moveTo(xx, yy); }
+  ctx.stroke();
+  // 感温包
+  ctx.beginPath(); ctx.arc(x + w + 16, y + 18, 8, 0, TAU); ctx.strokeStyle = PAPER.ink; ctx.lineWidth = 1.4; ctx.stroke();
+  line(x + w, y + 18, x + w + 8, y + 18, 1, PAPER.ink2, alpha * 0.8);
+  ctx.restore();
+}
+
+function drawPipes(t, alpha, k, reverse, phase) {
+  const C = { suction: PAPER.cold, discharge: PAPER.heat, liquid: PAPER.heat2 };
+  for (const [name, pts] of Object.entries(PIPE)) {
+    strokePartial(pts, k, { w: 10, color: PAPER.base, alpha: alpha * 0.85 });
+    strokePartial(pts, k, { w: 2.6, color: C[name], alpha });
+    strokePartial(pts, k, { w: 1, color: rgba(PAPER.base, 0.7), alpha: alpha * 0.8 });
+  }
+  if (k >= 1) {
+    for (const [name, pts] of Object.entries(PIPE)) flowMarks(pts, t + phase, { gap: 62, speed: 40, color: C[name], alpha: alpha * 0.85, size: 5, reverse });
+  }
+}
+
+// 空气流线
+function streamCurve(pts, color, alpha, w = 1.6, dash = null, head = true) {
+  poly(pts, w, color, alpha, false, dash);
+  if (head) {
+    const p0 = pts.at(-2), p1 = pts.at(-1);
+    arrowHead(p1[0], p1[1], Math.atan2(p1[1] - p0[1], p1[0] - p0[0]), 10, color, alpha);
+  }
+}
+function drawRoomAir(t, alpha, cool) {
+  const warm = mix(PAPER.heat, PAPER.cold, cool);
+  // 吸入
+  for (let i = 0; i < 4; i++) {
+    const y = 300 + i * 62;
+    streamCurve([[430, y], [520, y + 18], [600, y + 34], [636, y + 46]], mix(PAPER.heat, PAPER.ink2, 0.4), alpha * 0.45, 1.2, [6, 8]);
+  }
+  // 吹出：从导风板斜向下
+  for (let i = 0; i < 5; i++) {
+    const k = i / 4, x0 = 700 + k * 380, y0 = G.inU.y1 - 12;
+    const x1 = x0 - 140 - k * 40, y1 = y0 + 230 + k * 60;
+    streamCurve([[x0, y0], [x0 - 30, y0 + 90], [x0 - 100, y0 + 170], [x1, y1]], warm, alpha * (0.55 - k * 0.05), 1.8);
+  }
+  // 冷气颗粒
+  const out = mix(PAPER.cold, PAPER.cold2, 0.25);
+  for (let i = 0; i < 26; i++) {
+    const ph = hash(i, 31), sp = 0.12 + hash(i, 32) * 0.1, k = (t * sp + ph) % 1;
+    const x = 780 + hash(i, 33) * 300 - k * 240, y = G.inU.y1 + 6 + k * 200;
+    ctx.save(); ctx.globalAlpha = alpha * (1 - k) * 0.5; ctx.fillStyle = out;
+    ctx.beginPath(); ctx.arc(x, y, 2.2, 0, TAU); ctx.fill(); ctx.restore();
+  }
+}
+function drawOutdoorAir(t, alpha, hot) {
+  const col = mix(PAPER.ink2, PAPER.heat, hot);
+  // 进风（被吸入盘管）
+  for (let i = 0; i < 4; i++) {
+    const y = 470 + i * 66;
+    streamCurve([[1380, y - 10], [1440, y], [1500, y + 8], [1536, y + 14]], PAPER.ink2, alpha * 0.4, 1.2, [6, 8]);
+  }
+  // 排风（热风）
+  for (let i = 0; i < 5; i++) {
+    const y0 = 540 + i * 44;
+    streamCurve([[G.fan.cx + G.fan.r + 14, y0], [2150, y0 - 12], [2240, y0 - 20], [2320, y0 - 26]], col, alpha * 0.55, 1.7);
+  }
+}
+
+function heatBeads(t, path, { t0, t1, count = 4, size = 7, color = PAPER.heat, alpha = 1 }) {
+  if (t < t0 || t > t1 + 3) return;
+  const total = pathLen(path);
+  for (let i = 0; i < count; i++) {
+    const ph = ((t - t0) / 3.4 + i / count) % 1, p = along(path, ph * total);
+    const a = Math.min(1, (t - t0) / 0.8) * alpha;
+    ctx.save(); ctx.globalAlpha = a * (0.3 + 0.7 * Math.sin(Math.PI * ph)); ctx.fillStyle = color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, size * (0.65 + 0.35 * Math.sin(Math.PI * ph)), 0, TAU); ctx.fill(); ctx.restore();
+  }
+}
+
+// 空气团：分子 + 温度 + 热流失
+function drawAirParcel(t, alpha) {
+  const x = 468, y = 424, w = 232, h = 204;
+  rrect(x, y, w, h, 8, rgba(PAPER.warm, 0.92), alpha, 1.8, PAPER.ink, [7, 6]);
+  txt('1 m³ 室内空气', x + 2, y - 18, { size: 20, weight: 500, alpha: alpha * 0.85, color: PAPER.ink2 });
+  const cool = A(t, 34.9, 1.5);
+  for (let i = 0; i < 46; i++) {
+    const baseX = x + 18 + hash(i, 41) * (w - 36), baseY = y + 20 + hash(i, 42) * (h - 40);
+    const px = baseX + Math.sin(t * (1.1 + hash(i, 43)) + i) * 7, py = baseY + Math.cos(t * 1.3 + i * 1.7) * 7;
+    ctx.save(); ctx.globalAlpha = alpha * 0.7; ctx.fillStyle = mix(PAPER.heat, PAPER.cold, cool);
+    ctx.beginPath(); ctx.arc(px, py, 2.8, 0, TAU); ctx.fill(); ctx.restore();
+  }
+  const T = lerp(26, 18, cool);
+  txt(T.toFixed(0), x + w - 44, y + h + 62, { size: 54, mono: true, weight: 600, alpha, color: mix(PAPER.heat, PAPER.cold, cool), align: 'right' });
+  txt('°C', x + w - 36, y + h + 62, { size: 24, mono: true, alpha, color: PAPER.ink2 });
+  const heat = 1 - cool;
+  for (let i = 0; i < 3; i++) {
+    const yy = y + 48 + i * 52;
+    arrow(x + w + 8, yy, x + w + 92, yy - 14, { size: 9, color: PAPER.heat, alpha: alpha * 0.7 * heat, w: 1.2 });
+  }
+  txt('热被抽走', x + w + 96, y + 76, { size: 20, weight: 700, alpha: alpha * heat, color: PAPER.heat });
+}
+
+// ───────── 文字层 ─────────
+function titles(t) {
+  const a1 = vis(t, 0.6, 5.0, 0.55, 0.5);
+  if (a1 > 0) {
+    txt('01 / 拆开一台家用分体机', 646, 236, { size: 19 * U, mono: true, color: PAPER.ink2, alpha: a1, weight: 400 });
+    txt('空调从来不制造', 642, 302, { size: 52 * U, weight: 900, color: PAPER.ink, alpha: a1 });
+    txt('“冷气”', 1012, 302, { size: 52 * U, weight: 900, color: PAPER.heat, alpha: a1 });
+    line(1012, 314, 1176, 314, 2.6, PAPER.heat, a1 * 0.9);
+  }
+  const a2 = vis(t, 6.1, 11.9, 0.6, 0.4);
+  if (a2 > 0) {
+    txt('它不制冷', 700, 300, { size: 60 * U, weight: 900, color: PAPER.ink, alpha: a2 });
+    txt('它搬热', 990, 300, { size: 60 * U, weight: 900, color: PAPER.heat, alpha: a2 });
+    txt('02 / 热量从屋里，搬到屋外', 700, 236, { size: 17 * U, mono: true, color: PAPER.ink2, alpha: a2 * 0.9, weight: 400 });
+  }
+}
+
+const AN = {
+  carry(t) {
+    const a = vis(t, 6.6, 12.0, 0.5, 0.4);
+    if (a <= 0) return;
+    txt('室内', 700, 224, { size: 26 * U, mono: true, alpha: a, color: PAPER.ink2, weight: 600 });
+    txt('室外', 1660, 224, { size: 26 * U, mono: true, alpha: a, color: PAPER.ink2, weight: 600 });
+    txt('26 °C', 470, 470, { size: 40 * U, mono: true, alpha: a, color: PAPER.heat, weight: 600 });
+    txt('35 °C', 1998, 330, { size: 40 * U, mono: true, alpha: a, color: PAPER.heat, weight: 600 });
+    // 概念热量通道
+    const path = [[560, 470], [660, 470], [900, 470], [1124, 470], [1300, 520], [1500, 640], [1700, 700], [1966, 636], [2150, 620], [2320, 600]];
+    strokePartial(path, A(t, 7.4, 1.6), { w: 1.6, color: PAPER.heat, alpha: a * 0.5, dash: [9, 10] });
+    heatBeads(t, path, { t0: 8.2, t1: 12.0, count: 4, size: 8, alpha: a, color: PAPER.heat });
+    txt('热量', 1290, 470, { size: 24 * U, weight: 700, alpha: a * 0.9, color: PAPER.heat });
+    arrow(1264, 490, 1298, 560, { size: 9, color: PAPER.heat, alpha: a * 0.7, w: 1 });
+  },
+  circuit(t) {
+    const a = vis(t, 13.4, 19.3, 0.5, 0.35);
+    if (a <= 0) return;
+    leader('蒸发器', 690, 330, 810, 400, { size: 30 * U, alpha: a });
+    leader('压缩机', 1690, 958, 1676, 900, { size: 30 * U, alpha: a, gapY: -4 });
+    leader('冷凝器', 1880, 440, 1830, 486, { size: 30 * U, alpha: a });
+    leader('膨胀阀', 1094, 852, 1146, 748, { size: 30 * U, alpha: a, align: 'right' });
+    txt('制冷剂：蒸发 ⇄ 冷凝', 1400, 1020, { size: 26 * U, mono: false, alpha: a * 0.85, color: PAPER.ink2, align: 'center', weight: 500 });
+    txt('低压回气', 1250, 418, { size: 16 * U, mono: true, alpha: a * 0.6, color: PAPER.cold, weight: 400 });
+    txt('高压排气', 1806, 640, { size: 16 * U, mono: true, alpha: a * 0.6, color: PAPER.heat, weight: 400, align: 'left' });
+  },
+  evaporator(t) {
+    const a = vis(t, 20.4, 33.3, 0.5, 0.35);
+    if (a <= 0) return;
+    leader('蒸发器（室内侧）', 662, 372, 760, 404, { size: 26 * U, alpha: a });
+    txt('室内空气  26 °C', 560, 636, { size: 26 * U, mono: false, weight: 700, alpha: a * 0.95, color: PAPER.heat });
+    txt('出风   18 °C', 560, 692, { size: 26 * U, mono: false, weight: 700, alpha: a, color: PAPER.cold });
+    arrow(600, 600, 660, 552, { size: 10, color: PAPER.heat, alpha: a * 0.55, w: 1.4 });
+    const b = vis(t, 22.0, 33.3, 0.5, 0.3);
+    txt('低压液态 5 °C → 吸热沸腾 → 气体', 1098, 598, { size: 15, alpha: b, color: PAPER.cold, weight: 600, align: 'right' });
+    // 热从空气进入盘管
+    for (let i = 0; i < 4; i++) {
+      const x = 560 + i * 38;
+      arrow(x, 654, x + 20, 580, { size: 8, color: PAPER.heat, alpha: a * 0.45, w: 1 });
+    }
+  },
+  air(t) {
+    const a = vis(t, 34.3, 39.1, 0.5, 0.3);
+    if (a <= 0) return;
+    drawAirParcel(t, a);
+    txt('少的不是“冷”，是热', 470, 806, { size: 32 * U, weight: 900, alpha: a, color: PAPER.ink });
+  },
+  compress(t) {
+    const a = vis(t, 40.3, 46.2, 0.5, 0.35);
+    if (a <= 0) return;
+    readout(1478, 636, '压力', '18', 'bar', { alpha: a, color: PAPER.heat, size: 50 * U });
+    readout(1478, 758, '温度', '75', '°C', { alpha: a, color: PAPER.heat, size: 50 * U });
+    dial(1492, 866, 50, 18, 30, { label: 'bar', color: PAPER.heat, alpha: a * 0.9, size: 13 });
+    txt('压缩机', 1610, 962, { size: 24 * U, weight: 900, alpha: a, color: PAPER.ink });
+    txt('涡旋盘把气体压进更小的空间', 1740, 962, { size: 18 * U, alpha: a * 0.8, color: PAPER.ink2, weight: 400 });
+  },
+  condense(t) {
+    const a = vis(t, 47.4, 54.9, 0.5, 0.35);
+    if (a <= 0) return;
+    leader('冷凝器（室外侧）', 1760, 452, 1650, 500, { size: 26 * U, alpha: a, align: 'right' });
+    leader('风扇', 1860, 810, 1966, 750, { size: 26 * U, alpha: a, align: 'right' });
+    readout(2176, 560, '排气', '75', '°C', { alpha: a, color: PAPER.heat, size: 44 * U });
+    readout(2176, 670, '冷凝后', '45', '°C', { alpha: a * 0.95, color: PAPER.heat, size: 44 * U });
+    txt('气体 → 液体', 2176, 722, { size: 20 * U, alpha: a, color: PAPER.ink2, weight: 600 });
+  },
+  hotair(t) {
+    const a = vis(t, 55.6, 60.8, 0.5, 0.3);
+    if (a <= 0) return;
+    txt('这股热风', 2220, 470, { size: 30 * U, weight: 900, alpha: a, color: PAPER.heat, align: 'center' });
+    txt('来自你屋里', 2220, 512, { size: 30 * U, weight: 900, alpha: a, color: PAPER.heat, align: 'center' });
+    readout(2230, 720, '排风温度', '45', '°C', { alpha: a, color: PAPER.heat, size: 50 * U, align: 'center' });
+  },
+  valve(t) {
+    const a = vis(t, 62.1, 66.9, 0.5, 0.3);
+    if (a <= 0) return;
+    txt('膨胀阀', 1118, 912, { size: 26 * U, weight: 900, alpha: a, color: PAPER.ink, align: 'center' });
+    readout(1006, 646, '压力', '5', 'bar', { alpha: a, color: PAPER.cold, size: 42 * U, align: 'right' });
+    readout(1006, 748, '温度', '5', '°C', { alpha: a, color: PAPER.cold, size: 42 * U, align: 'right' });
+    txt('节流降压', 1006, 806, { size: 17 * U, alpha: a * 0.9, color: PAPER.ink2, align: 'right', weight: 500 });
+  },
+  loop(t) {
+    const a = vis(t, 68.4, 73.1, 0.6, 0.3);
+    if (a <= 0) return;
+    rrect(1210, 960, 380, 96, 6, rgba(PAPER.warm, 0.9), a * 0.9, 1.2, rgba(PAPER.ink, 0.6));
+    txt('冷气产量 / COLD OUTPUT', 1228, 982, { size: 15, mono: true, alpha: a * 0.8, color: PAPER.ink2, weight: 400 });
+    txt('0', 1228, 1040, { size: 46, mono: true, alpha: a, color: PAPER.ink, weight: 600 });
+    txt('它只是把热，挪了个地方', 1400, 1036, { size: 19, alpha: a * 0.9, color: PAPER.ink2, weight: 500 });
+  },
+  numbers(t) {
+    const a = vis(t, 73.6, 82.6, 0.6, 0.35);
+    if (a <= 0) return;
+    const bx = 2246, by = 236, bw = 660, bh = 560;
+    rrect(bx, by, bw, bh, 10, rgba(PAPER.warm, 0.92), a, 1.6, PAPER.ink);
+    txt('能效比 · COP', bx + 28, by + 44, { size: 20 * U, mono: true, alpha: a, color: PAPER.ink2, weight: 600 });
+    txt('一份电，搬走三份多热', bx + 28, by + 96, { size: 30 * U, weight: 900, alpha: a, color: PAPER.ink });
+    const cop = 3.4 * A(t, 74.9, 1.3);
+    txt(cop.toFixed(1), bx + 28, by + 208, { size: 86 * U, mono: true, weight: 600, alpha: a, color: PAPER.elec });
+    txt('2500 W ÷ 735 W', bx + 30, by + 246, { size: 18 * U, mono: true, alpha: a * 0.8, color: PAPER.ink2, weight: 400 });
+    const k1 = A(t, 75.4, 1.1), k2 = A(t, 76.2, 1.3), barW = 470;
+    txt('输入电功率', bx + 28, by + 300, { size: 18 * U, alpha: a, color: PAPER.ink2, weight: 400 });
+    rrect(bx + 28, by + 310, barW * k1, 20, 3, PAPER.elec, a);
+    txt('735 W', bx + 28 + barW + 14, by + 328, { size: 20 * U, mono: true, alpha: a, color: PAPER.elec, weight: 600 });
+    txt('搬走的热量', bx + 28, by + 392, { size: 18 * U, alpha: a, color: PAPER.ink2, weight: 400 });
+    rrect(bx + 28, by + 402, barW * k2, 20, 3, PAPER.heat, a);
+    txt('2500 W', bx + 28 + barW + 14, by + 420, { size: 20 * U, mono: true, alpha: a, color: PAPER.heat, weight: 600 });
+    txt('搬走的热 > 消耗的电', bx + 28, by + 486, { size: 24 * U, weight: 900, alpha: a, color: PAPER.heat });
+    txt('能量守恒没有被打破：它不是造能量，是在搬能量', bx + 28, by + 528, { size: 17 * U, alpha: a * 0.85, color: PAPER.ink2, weight: 400 });
+  },
+  heatpump(t) {
+    const a = vis(t, 84.4, 92.9, 0.5, 0.3);
+    if (a <= 0) return;
+    const s = spring(t - 87.2, { freq: 2.0, damp: 0.5 });
+    if (s > 0.02) {
+      ctx.save(); ctx.globalAlpha = a * clamp(s * 1.2);
+      ctx.translate(1400, 886); ctx.rotate(-0.035); ctx.scale(lerp(1.22, 1, clamp(s)), lerp(1.22, 1, clamp(s)));
+      rrect(-162, -56, 324, 112, 6, 'rgba(0,0,0,0)', 1, 2.4, PAPER.heat, null, clamp(s * 0.9));
+      rrect(-150, -46, 300, 92, 4, 'rgba(0,0,0,0)', 1, 1, PAPER.heat, [5, 4]);
+      txt('热　泵', 0, 12, { size: 58 * U, weight: 900, color: PAPER.heat, align: 'center' });
+      txt('HEAT PUMP', 0, 40, { size: 14 * U, mono: true, color: PAPER.heat, align: 'center', weight: 600, ls: 3 });
+      ctx.restore();
+    }
+    txt('夏天：热从里往外搬　　冬天：热从外往里搬', 1400, 1052, { size: 24 * U, alpha: a * 0.85, color: PAPER.ink2, align: 'center', weight: 500 });
+  },
+  reverse(t) {
+    const a = vis(t, 95.2, 100.4, 0.5, 0.3);
+    if (a <= 0) return;
+    txt('室内：放热', 700, 296, { size: 34 * U, weight: 900, alpha: a, color: PAPER.heat });
+    txt('室外：吸热', 1980, 296, { size: 34 * U, weight: 900, alpha: a, color: PAPER.cold });
+    readout(880, 850, '室内', '20', '°C', { alpha: a, color: PAPER.heat, size: 48 * U });
+    readout(1960, 850, '室外', '-5', '°C', { alpha: a, color: PAPER.cold, size: 48 * U, align: 'right' });
+    txt('同一条管路，换个方向', 1400, 1060, { size: 24 * U, alpha: a, color: PAPER.ink2, align: 'center', weight: 500 });
+    // 反向箭头
+    arrow(1290, 560, 1100, 560, { size: 14, color: PAPER.cold, alpha: a * 0.7, w: 1.6 });
+    arrow(1400, 560, 1600, 560, { size: 14, color: PAPER.heat, alpha: a * 0.7, w: 1.6 });
+  },
+  room(t) {
+    const a = vis(t, 101.8, 106.8, 0.5, 0.3);
+    if (a <= 0) return;
+    txt('吹出来的不是冷气', 620, 690, { size: 40 * U, weight: 900, alpha: a, color: PAPER.ink });
+    txt('是被拿走了热的空气', 620, 748, { size: 28 * U, weight: 700, alpha: a, color: PAPER.cold });
+    readout(600, 268, '出风', '18', '°C', { alpha: a, color: PAPER.cold, size: 40 * U, align: 'right' });
+  },
+};
+
+// 结尾图章
+function stamp(t) {
+  const s = spring(t - 111.6, { freq: 1.7, damp: 0.62 });
+  if (t < 111.5 || s <= 0.01) return;
+  const a = clamp(s * 1.3);
+  ctx.save();
+  ctx.globalAlpha = a;
+  ctx.translate(W / 2, H * 0.52); ctx.rotate(-0.026);
+  const sc = lerp(1.24, 1, clamp(s));
+  ctx.scale(sc, sc);
+  // 纸面遮罩（让后面的图退后）
+  ctx.fillStyle = rgba(PAPER.warm, 0.94); ctx.fillRect(-560, -230, 1120, 460);
+  ctx.strokeStyle = PAPER.heat; ctx.lineWidth = 5; ctx.strokeRect(-560, -230, 1120, 460);
+  ctx.strokeStyle = rgba(PAPER.heat, 0.55); ctx.lineWidth = 1.2; ctx.strokeRect(-542, -212, 1084, 424);
+  txt('它不是造冷机', 0, -28, { size: 72 * U, weight: 900, color: PAPER.ink, align: 'center' });
+  txt('是一台搬热的泵', 0, 74, { size: 78 * U, weight: 900, color: PAPER.heat, align: 'center' });
+  txt('0 冷气 · 100% 搬热', 0, 148, { size: 24 * U, mono: true, color: PAPER.ink2, align: 'center', weight: 600, ls: 1 });
+  txt('示意图 · 蒸气压缩式热泵循环 / 数据为 1 匹机型示意值', 0, 196, { size: 15 * U, mono: false, color: PAPER.ink2, align: 'center', weight: 400, alpha: 0.85 });
+  ctx.restore();
+}
+
+// ───────── 主循环 ─────────
+window.DUR = DUR;
+window.render = (t) => {
+  const cam = camAt(t);
+  ctx.save();
+  ctx.fillStyle = PAPER.base; ctx.fillRect(0, 0, W, H);
+  if (paperPattern) { ctx.globalAlpha = 1; ctx.fillStyle = paperPattern; ctx.fillRect(0, 0, W, H); }
+  ctx.save();
+  camera(ctx, W, H, { x: cam.x, y: cam.y, zoom: cam.z });
+
+  // 网格
+  const halfW = W / (2 * cam.z), halfH = H / (2 * cam.z);
+  const gx0 = Math.floor((cam.x - halfW) / 80) * 80, gx1 = cam.x + halfW, gy0 = Math.floor((cam.y - halfH) / 80) * 80, gy1 = cam.y + halfH;
+  ink(1, PAPER.grid, 0.2);
+  for (let x = gx0; x <= gx1; x += 80) { ctx.beginPath(); ctx.moveTo(x, gy0); ctx.lineTo(x, gy1); ctx.stroke(); }
+  for (let y = gy0; y <= gy1; y += 80) { ctx.beginPath(); ctx.moveTo(gx0, y); ctx.lineTo(gx1, y); ctx.stroke(); }
+
+  // 图纸标题框（宽镜头时才可见）
+  const fa = vis(t, 5.6, DUR, 0.8, 0.0);
+  if (fa > 0) {
+    ink(1.2, PAPER.ink2, fa * 0.45);
+    ctx.strokeRect(560, 176, 1720, 820);
+    txt('分体式房间空调器 · 制冷循环原理', 574, 166, { size: 15 * U, mono: false, alpha: fa * 0.7, color: PAPER.ink2, weight: 500 });
+    txt('示意 · 非比例', 2262, 166, { size: 15 * U, mono: true, alpha: fa * 0.7, color: PAPER.ink2, align: 'right' });
+    dimLine(652, 596, 1112, 596, '室内机', { alpha: fa * 0.45, size: 13, off: 22 });
+  }
+
+  drawWall(vis(t, 6.2, DUR, 0.7, 0.0) * (1 - 0.55 * A(t, 111.6, 1.2)));
+  drawIndoorUnit(t, 1 - 0.45 * A(t, 111.6, 1.2), vis(t, 20.0, 33.4, 0.6, 0.2) * 0.9);
+  drawOutdoorUnit(t, vis(t, 6.4, DUR, 0.8, 0.0) * (1 - 0.5 * A(t, 111.6, 1.2)));
+  drawFan(t, vis(t, 6.4, DUR, 0.6, 0.0) * vis(t, 46.6, 61.2, 0.5, 0.4) * (1 - 0.5 * A(t, 111.6, 1.2)), t * 4.2);
+  drawCondenserFanHeat(t, vis(t, 47.0, 61.0, 0.5, 0.4) * 0.9);
+  drawCompressor(t, vis(t, 12.8, DUR, 0.7, 0.0) * (1 - 0.55 * A(t, 111.6, 1.2)), A(t, 13.2, 1.2), t * 2.4, clamp((t - 39.5) / 5) * 0.9);
+  const valveA = vis(t, 13.0, DUR, 0.7, 0.0) * (1 - 0.55 * A(t, 111.6, 1.2));
+  drawValve(t, valveA, 0.5 + 0.15 * Math.sin(t * 2.2));
+
+  drawPipes(t, vis(t, 13.4, DUR, 0.6, 0.0) * (1 - 0.5 * A(t, 111.6, 1.2)), A(t, 13.4, 4.4), seg(t, 93.6, 96.4) > 0.5, seg(t, 93.4, 96.4) * 3.5);
+  drawRoomAir(t, vis(t, 0.9, DUR, 0.6, 0.0) * (1 - 0.5 * A(t, 111.6, 1.2)), clamp((t - 8) / 18) * 0.85 + (t > 100 ? 0.5 : 0));
+  drawOutdoorAir(t, vis(t, 6.8, DUR, 0.8, 0.0) * (1 - 0.5 * A(t, 111.6, 1.2)) * (1 - seg(t, 61.0, 61.4)), 1 - clamp(seg(t, 93.2, 95.6) * 1.6));
+
+  // 文字与标注
+  const legendA = Math.max(vis(t, 13.6, 19.3, 0.6, 0.3), vis(t, 68.0, 73.0, 0.5, 0.3));
+  if (legendA > 0) drawLegend(t, legendA);
+  titles(t);
+  AN.carry(t); AN.circuit(t); AN.evaporator(t); AN.air(t); AN.compress(t);
+  AN.condense(t); AN.hotair(t); AN.valve(t); AN.loop(t); AN.numbers(t);
+  AN.heatpump(t); AN.reverse(t); AN.room(t);
+
+  ctx.restore(); // 世界
+  if (vignette) { ctx.globalAlpha = 1; ctx.drawImage(vignette, 0, 0); }
+  stamp(t);
+  ctx.restore();
+};
+
+makePaper(); makeVignette();
+await loadFonts([F.cn(400, 16), F.cn(700, 16), F.cn(900, 16), F.mono(400, 16), F.mono(600, 16)]);
+window.render(0);
+window.READY = true;
+</script>
+</body>
+</html>
